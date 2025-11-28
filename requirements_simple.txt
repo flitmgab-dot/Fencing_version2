@@ -1,0 +1,7 @@
+# Core dependencies for Pose Analysis Studio
+numpy
+opencv-python
+matplotlib
+pandas
+PyQt5
+mediapipe
