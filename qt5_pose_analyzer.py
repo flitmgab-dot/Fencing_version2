@@ -285,6 +285,103 @@ class PoseAnalyzer:
             return float('inf')
         return total_dev / count
 
+    def _score_against_reference(self, angles: Dict[str, float], reference: Dict[str, Dict[str, float]],
+                                 dominant_hand: str) -> int:
+        """Score how well the current frame matches a particular reference stance."""
+        if not reference:
+            return 0
+
+        score = 0
+        for angle_name, angle_value in angles.items():
+            if angle_value is None or np.isnan(angle_value):
+                continue
+
+            ref = reference.get(angle_name)
+            if not ref:
+                continue
+
+            level = self._get_angle_level(angle_name, dominant_hand)
+            if not level:
+                continue
+
+            deviation = abs(angle_value - ref['ideal_value'])
+            base_value = self._get_level_scores(level)
+            factor = self._get_deviation_factor(deviation)
+            score += base_value * factor
+
+        return score
+
+    def _get_level_scores(self, level: str) -> int:
+        """Return the base point value for a weighting level."""
+        if level == 'high':
+            return 15
+        if level == 'middle':
+            return 10
+        if level == 'low':
+            return 5
+        return 0
+
+    def _get_deviation_factor(self, deviation: float) -> float:
+        """Return the percentage of points to award based on deviation ranges."""
+        if deviation <= 10.0:
+            return 1.0
+        if 10.0 < deviation <= 30.0:
+            return 0.5
+        if 30.0 < deviation <= 50.0:
+            return 0.25
+        return 0.0
+
+    def _get_angle_level(self, angle_name: str, dominant_hand: str) -> Optional[str]:
+        """Map each angle to a level (high/middle/low) based on dominance."""
+        dominant_hand = dominant_hand or 'right'
+        dom_arm = f"{dominant_hand}_elbow"
+        dom_shoulder = f"{dominant_hand}_shoulder"
+
+        high_angles = {'left_knee', 'right_knee', 'torso_angle'}
+        middle_angles = {'left_ankle', 'right_ankle', 'left_foot_angle', 'right_foot_angle'}
+        low_angles = {'left_hip', 'right_hip'}
+
+        if angle_name in high_angles or angle_name == dom_arm:
+            return 'high'
+        if angle_name == dom_shoulder or angle_name in middle_angles:
+            return 'middle'
+        if angle_name in low_angles:
+            return 'low'
+        return None
+
+    def _compute_weighted_deviation_ratio(self, angles: Dict[str, float],
+                                          reference: Dict[str, Dict[str, float]],
+                                          dominant_hand: str) -> Optional[float]:
+        """Calculate weighted deviation ratios across angles using the same high/middle/low weights."""
+        if not reference:
+            return None
+
+        total_weight = 0.0
+        weighted_deviation = 0.0
+        for angle_name, angle_value in angles.items():
+            if angle_value is None or np.isnan(angle_value):
+                continue
+
+            ref = reference.get(angle_name)
+            if not ref:
+                continue
+
+            level = self._get_angle_level(angle_name, dominant_hand)
+            weight = self._get_level_scores(level) if level else 0
+            if weight <= 0:
+                continue
+
+            ideal_value = ref.get('ideal_value', 0.0)
+            denominator = abs(ideal_value) if abs(ideal_value) > 1e-3 else 1.0
+            ratio = abs(angle_value - ideal_value) / denominator
+            total_weight += weight
+            weighted_deviation += weight * ratio
+
+        if total_weight == 0.0:
+            return None
+
+        return weighted_deviation / total_weight
+
     def _select_stance_by_deviation(self, en_garde_refs, lunge_refs, en_garde_deviation, lunge_deviation) -> str:
         """Prefer the stance whose learned angles are closer to the current frame."""
         if en_garde_refs and not lunge_refs:
@@ -293,9 +390,20 @@ class PoseAnalyzer:
             return 'lunge'
         if not en_garde_refs and not lunge_refs:
             return 'unknown'
-        if en_garde_deviation <= lunge_deviation:
+
+        en_finite = np.isfinite(en_garde_deviation)
+        lu_finite = np.isfinite(lunge_deviation)
+
+        if en_finite and not lu_finite:
             return 'en_garde'
-        return 'lunge'
+        if lu_finite and not en_finite:
+            return 'lunge'
+
+        if en_finite and lu_finite:
+            return 'en_garde' if en_garde_deviation <= lunge_deviation else 'lunge'
+
+        # Both infinite (no matching angles), default to en garde
+        return 'en_garde'
 
     def detect_stance_from_references(self, angles: Dict[str, float], handedness: str) -> str:
         """
@@ -317,39 +425,31 @@ class PoseAnalyzer:
         # Compare current angles to reference data for each stance
         en_garde_score = 0
         lunge_score = 0
-        
-        # Use 20 degree margin for stance detection (consistent with error detection)
+
+        # Use 20 degree margin for fallback scoring, even though the new award is based on deviation tiers
         margin = 20.0
         en_garde_deviation = self._calculate_average_deviation(angles, en_garde_refs)
         lunge_deviation = self._calculate_average_deviation(angles, lunge_refs)
 
-        if en_garde_refs:
-            # Compare angles to en garde reference using 20 degree margin
-            for angle_name, angle_value in angles.items():
-                if angle_value is None or np.isnan(angle_value):
-                    continue
-                if angle_name in en_garde_refs:
-                    ideal = en_garde_refs[angle_name]['ideal_value']
-                    deviation = abs(angle_value - ideal)
-                    # Score based on how close to ideal (within 20 degrees = good match)
-                    if deviation <= margin:
-                        en_garde_score += 10
-                    elif deviation <= margin * 2:
-                        en_garde_score += 5
-        
-        if lunge_refs:
-            # Compare angles to lunge reference using 20 degree margin
-            for angle_name, angle_value in angles.items():
-                if angle_value is None or np.isnan(angle_value):
-                    continue
-                if angle_name in lunge_refs:
-                    ideal = lunge_refs[angle_name]['ideal_value']
-                    deviation = abs(angle_value - ideal)
-                    # Score based on how close to ideal (within 20 degrees = good match)
-                    if deviation <= margin:
-                        lunge_score += 10
-                    elif deviation <= margin * 2:
-                        lunge_score += 5
+        dominant_hand = self.current_handedness
+        en_garde_score = self._score_against_reference(
+            angles, en_garde_refs, dominant_hand
+        )
+        lunge_score = self._score_against_reference(
+            angles, lunge_refs, dominant_hand
+        )
+
+        # Calculate lunge similarity
+        lunge_ratio = self._compute_weighted_deviation_ratio(
+            angles, self.reference_analyzer.get_ideal_angles('lunge', dominant_hand), dominant_hand
+        )
+        if lunge_ratio is not None:
+            similarity = max(0.0, min(1.0, 1.0 - lunge_ratio))
+            analysis['lunge_similarity_percent'] = round(similarity * 100.0, 1)
+            analysis['is_correct_lunge'] = lunge_ratio <= 0.05
+            analysis['lunge_deviation_ratio'] = lunge_ratio
+
+        # Determine stance based on which reference matches better
         
         # Determine stance based on which reference matches better
         stance_by_score = None
@@ -398,9 +498,8 @@ class PoseAnalyzer:
         # If no reference data, try both stances to see which one has data
         stance = 'unknown'
         if self.reference_analyzer:
-            # Try to detect stance by comparing to references
             stance = self.detect_stance_from_references(angles, handedness)
-            
+
             # If detection failed but we have reference data, check which stance has references
             if stance == 'unknown':
                 en_garde_refs = self.reference_analyzer.get_ideal_angles('en_garde', handedness)
@@ -2082,7 +2181,7 @@ class PoseAnalysisMainWindow(QMainWindow):
             pass
             
             # Update analysis text
-            self.update_analysis_text(angles)
+            self.update_analysis_text(angles, analysis_info)
             self.update_error_list(analysis_info)
     
     def analyze_full_video(self):
@@ -2135,7 +2234,7 @@ class PoseAnalysisMainWindow(QMainWindow):
         )
         self.pose_analyzer.set_handedness(handedness)
     
-    def update_analysis_text(self, angles: dict):
+    def update_analysis_text(self, angles: dict, analysis_info: Optional[Dict[str, Any]] = None):
         """Update analysis text with current angles."""
         text = "Current Frame Analysis:\n\n"
         
@@ -2145,6 +2244,16 @@ class PoseAnalysisMainWindow(QMainWindow):
                     text += f"{angle_name.replace('_', ' ').title()}: {value:.1f}°\n"
         else:
             text += "No pose detected in current frame"
+            return  # nothing to append below
+        
+        if analysis_info:
+            similarity = analysis_info.get('lunge_similarity_percent')
+            if similarity is not None:
+                text += f"\nLunge similarity: {similarity:.1f}%\n"
+                if analysis_info.get('is_correct_lunge'):
+                    text += "✅ Matches learned lunge window\n"
+                else:
+                    text += "⚠️ Slight deviation from learned lunge\n"
         
         self.analysis_text.setText(text)
     
