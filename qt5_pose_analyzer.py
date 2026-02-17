@@ -5,6 +5,7 @@ Desktop interface for video pose analysis with angle measurements
 """
 
 import sys
+import json
 import cv2
 import mediapipe as mp
 import numpy as np
@@ -25,6 +26,8 @@ from datetime import datetime
 from mediapipe_compat import MediaPipeCompat
 from fencing_stance_validator import FencingStanceValidator
 from reference_angle_analyzer import ReferenceAngleAnalyzer
+
+LAST_REFERENCE_PATH_STORE = os.path.expanduser("~/.pose_analysis_last_reference.json")
 
 class PoseAnalysisWorker(QThread):
     """Worker thread for pose analysis processing."""
@@ -94,7 +97,8 @@ class PoseAnalyzer:
     """Pose analysis class with MediaPipe integration."""
     
     def __init__(self, model_complexity=1, min_detection_confidence=0.5, 
-                 min_tracking_confidence=0.5, reference_analyzer=None):
+                 min_tracking_confidence=0.5, stance_confidence_threshold=20.0,
+                 confidence_alpha=0.75, confidence_beta=0.02, reference_analyzer=None):
         """Initialize pose analyzer."""
         self.mp_compat = MediaPipeCompat()
         self.mp_pose = self.mp_compat.mp_pose
@@ -114,6 +118,13 @@ class PoseAnalyzer:
         
         # Reference analyzer for ideal angles (optional)
         self.reference_analyzer = reference_analyzer
+        self._lunge_action_state = {'active': False, 'min_ratio': 1.0}
+        self._last_lunge_action_result: Optional[bool] = None
+        self._last_lunge_action_similarity: Optional[float] = None
+        self.stance_confidence_threshold = stance_confidence_threshold
+        self.confidence_alpha = confidence_alpha
+        self.confidence_beta = confidence_beta
+        self.max_reference_score = 150.0
         
         # Store last analysis results for UI updates
         self.last_analysis = {
@@ -136,6 +147,25 @@ class PoseAnalyzer:
             'nose': 0, 'left_heel': 29, 'right_heel': 30,
             'left_foot_index': 31, 'right_foot_index': 32
         }
+        self.angle_center_map = {
+            'left_knee': 'left_knee',
+            'right_knee': 'right_knee',
+            'left_elbow': 'left_elbow',
+            'right_elbow': 'right_elbow',
+            'left_hip': 'left_hip',
+            'right_hip': 'right_hip',
+            'left_shoulder': 'left_shoulder',
+            'right_shoulder': 'right_shoulder',
+            'left_ankle': 'left_ankle',
+            'right_ankle': 'right_ankle',
+            'left_foot_angle': 'left_foot_index',
+            'right_foot_angle': 'right_foot_index',
+            'left_wrist': 'left_wrist',
+            'right_wrist': 'right_wrist',
+            'torso_angle': 'left_hip',
+            'spine_alignment': 'nose'
+        }
+        self.last_joint_centers: Dict[str, Optional[np.ndarray]] = {}
     
     def calculate_angle(self, point1: np.ndarray, point2: np.ndarray, point3: np.ndarray) -> float:
         """Calculate angle between three points."""
@@ -258,6 +288,11 @@ class PoseAnalyzer:
         except Exception as e:
             print(f"Error calculating angles: {e}")
         
+        centers = {}
+        for angle_name, center_key in self.angle_center_map.items():
+            center_coord = coords.get(center_key)
+            centers[angle_name] = center_coord
+        self.last_joint_centers = centers
         return angles
     
     def set_handedness(self, handedness: str):
@@ -268,6 +303,13 @@ class PoseAnalyzer:
             self.current_handedness = 'right'
         # Update last analysis metadata to reflect handedness change
         self.last_analysis['handedness'] = self.current_handedness
+    
+    def set_stance_confidence_threshold(self, threshold: float):
+        """Adjust the min score required to confidently label a stance."""
+        try:
+            self.stance_confidence_threshold = float(threshold)
+        except (TypeError, ValueError):
+            pass
     
     def _calculate_average_deviation(self, angles: Dict[str, float], ideal_reference: Dict[str, Dict[str, float]]) -> float:
         """Compute average absolute deviation from a set of ideal angles."""
@@ -382,6 +424,24 @@ class PoseAnalyzer:
 
         return weighted_deviation / total_weight
 
+    def _track_lunge_action(self, stance: str, ratio: Optional[float]):
+        """Update the action-level lunge state machine."""
+        state = self._lunge_action_state
+        if stance == 'lunge':
+            state['active'] = True
+            if ratio is not None:
+                state['min_ratio'] = min(state['min_ratio'], ratio)
+            return
+
+        if state['active']:
+            best_ratio = state['min_ratio']
+            action_ok = best_ratio <= 0.05
+            similarity = max(0.0, min(1.0, 1.0 - best_ratio))
+            self._last_lunge_action_result = action_ok
+            self._last_lunge_action_similarity = similarity
+            state['active'] = False
+            state['min_ratio'] = 1.0
+
     def _select_stance_by_deviation(self, en_garde_refs, lunge_refs, en_garde_deviation, lunge_deviation) -> str:
         """Prefer the stance whose learned angles are closer to the current frame."""
         if en_garde_refs and not lunge_refs:
@@ -405,7 +465,14 @@ class PoseAnalyzer:
         # Both infinite (no matching angles), default to en garde
         return 'en_garde'
 
-    def detect_stance_from_references(self, angles: Dict[str, float], handedness: str) -> str:
+    def _compute_raw_confidence(self, score: float, deviation: float) -> float:
+        """Combine angular score and spatial deviation into a raw [0,1] confidence."""
+        normalized_score = min(1.0, max(0.0, score / self.max_reference_score))
+        spatial = 1.0 - min(1.0, max(0.0, deviation / 180.0))
+        spatial_factor = spatial ** (1.0 - self.confidence_alpha)
+        return normalized_score * spatial_factor
+
+    def detect_stance_from_references(self, angles: Dict[str, float], handedness: str) -> Dict[str, Any]:
         """
         Detect stance by comparing angles to reference data.
         Only uses uploaded reference videos/images - no hardcoded values.
@@ -420,14 +487,12 @@ class PoseAnalyzer:
         lunge_refs = self.reference_analyzer.get_ideal_angles('lunge', handedness)
         
         if not en_garde_refs and not lunge_refs:
-            return 'unknown'
+            return {'stance': 'unknown', 'scores': {}, 'confidence_percent': {}}
         
         # Compare current angles to reference data for each stance
         en_garde_score = 0
         lunge_score = 0
-
-        # Use 20 degree margin for fallback scoring, even though the new award is based on deviation tiers
-        margin = 20.0
+        threshold = self.stance_confidence_threshold
         en_garde_deviation = self._calculate_average_deviation(angles, en_garde_refs)
         lunge_deviation = self._calculate_average_deviation(angles, lunge_refs)
 
@@ -439,23 +504,13 @@ class PoseAnalyzer:
             angles, lunge_refs, dominant_hand
         )
 
-        # Calculate lunge similarity
-        lunge_ratio = self._compute_weighted_deviation_ratio(
-            angles, self.reference_analyzer.get_ideal_angles('lunge', dominant_hand), dominant_hand
-        )
-        if lunge_ratio is not None:
-            similarity = max(0.0, min(1.0, 1.0 - lunge_ratio))
-            analysis['lunge_similarity_percent'] = round(similarity * 100.0, 1)
-            analysis['is_correct_lunge'] = lunge_ratio <= 0.05
-            analysis['lunge_deviation_ratio'] = lunge_ratio
-
         # Determine stance based on which reference matches better
         
         # Determine stance based on which reference matches better
         stance_by_score = None
-        if en_garde_score > lunge_score and en_garde_score > 20:
+        if en_garde_score > lunge_score and en_garde_score > threshold:
             stance_by_score = 'en_garde'
-        elif lunge_score > en_garde_score and lunge_score > 20:
+        elif lunge_score > en_garde_score and lunge_score > threshold:
             stance_by_score = 'lunge'
 
         fallback_stance = self._select_stance_by_deviation(
@@ -472,8 +527,8 @@ class PoseAnalyzer:
             else:
                 preferred_stance = fallback_stance
 
-        return preferred_stance or 'unknown'
-    
+        return {'stance': preferred_stance or 'unknown', 'scores': {'en_garde': en_garde_score, 'lunge': lunge_score}}
+
     def analyze_angles(self, angles: Dict[str, float]) -> Dict[str, Any]:
         """
         Analyze angles using ONLY uploaded reference videos/images.
@@ -488,7 +543,8 @@ class PoseAnalyzer:
             'has_reference': False,
             'source': 'reference_only',
             'accuracy': 0.0,
-            'handedness': handedness
+            'handedness': handedness,
+            'coaching': []
         }
         
         if not angles:
@@ -497,8 +553,11 @@ class PoseAnalyzer:
         # Detect stance using reference data only (no hardcoded values)
         # If no reference data, try both stances to see which one has data
         stance = 'unknown'
+        stance_confidence = {}
         if self.reference_analyzer:
-            stance = self.detect_stance_from_references(angles, handedness)
+            stance_info = self.detect_stance_from_references(angles, handedness)
+            stance = stance_info.get('stance', 'unknown')
+            stance_confidence = stance_info.get('confidence_percent', {})
 
             # If detection failed but we have reference data, check which stance has references
             if stance == 'unknown':
@@ -515,18 +574,37 @@ class PoseAnalyzer:
                     stance = 'en_garde'
         
         analysis['stance'] = stance
+        analysis['stance_confidence'] = stance_confidence
+        lunge_refs = self.reference_analyzer.get_ideal_angles('lunge', handedness) if self.reference_analyzer else {}
+        lunge_ratio = self._compute_weighted_deviation_ratio(angles, lunge_refs, handedness)
+        if lunge_ratio is not None:
+            similarity = max(0.0, min(1.0, 1.0 - lunge_ratio))
+            analysis['lunge_similarity_percent'] = round(similarity * 100.0, 1)
+            analysis['is_correct_lunge'] = lunge_ratio <= 0.05
+            analysis['lunge_deviation_ratio'] = lunge_ratio
+
+        if self._last_lunge_action_result is not None:
+            analysis['lunge_action_ok'] = self._last_lunge_action_result
+            if self._last_lunge_action_similarity is not None:
+                analysis['lunge_action_similarity_percent'] = round(self._last_lunge_action_similarity * 100.0, 1)
+            else:
+                analysis['lunge_action_similarity_percent'] = None
+
+        # Action level tracking
+        self._track_lunge_action(stance, lunge_ratio)
         
         # Only evaluate if we have reference data
-        if self.reference_analyzer and stance in ['en_garde', 'lunge']:
-            ref_eval = self.reference_analyzer.evaluate_angles(angles, stance, handedness=handedness)
-            
+        if self.reference_analyzer:
+            en_eval = self.reference_analyzer.evaluate_angles(angles, 'en_garde', handedness=handedness)
+            lu_eval = self.reference_analyzer.evaluate_angles(angles, 'lunge', handedness=handedness)
+            ref_eval = en_eval if stance == 'en_garde' else lu_eval
             if ref_eval and ref_eval.get('has_reference'):
                 analysis['has_reference'] = True
                 analysis['source'] = 'reference'
                 accuracy_val = float(ref_eval.get('accuracy_score', 0.0) or 0.0)
                 analysis['accuracy'] = accuracy_val
-                
-                # Add errors from reference evaluation
+                analysis['angle_confidence'] = ref_eval.get('angle_confidence', {})
+                analysis['angle_status'] = ref_eval.get('angle_status', {})
                 for err in ref_eval.get('errors', []):
                     analysis['errors'].append({
                         'angle': err.get('angle'),
@@ -534,10 +612,9 @@ class PoseAnalyzer:
                         'current': float(err.get('current', 0.0) or 0.0),
                         'target': float(err.get('ideal', 0.0) or 0.0),
                         'message': err.get('message', ''),
-                        'source': 'reference'
+                        'source': 'reference',
+                        'feedback': err.get('feedback')
                     })
-                
-                # Add warnings from reference evaluation
                 for warn in ref_eval.get('warnings', []):
                     analysis['warnings'].append({
                         'angle': warn.get('angle'),
@@ -545,18 +622,52 @@ class PoseAnalyzer:
                         'current': float(warn.get('current', 0.0) or 0.0),
                         'target': float(warn.get('ideal', 0.0) or 0.0),
                         'message': warn.get('message', ''),
-                        'source': 'reference'
+                        'source': 'reference',
+                        'feedback': warn.get('feedback')
                     })
-                
+                coaching = []
+                for bucket in ('perfect', 'warnings', 'errors'):
+                    for entry in ref_eval.get(bucket, []):
+                        tip = entry.get('feedback')
+                        if tip:
+                            coaching.append({
+                                'angle': entry.get('angle'),
+                                'feedback': tip,
+                                'severity': bucket
+                            })
+                analysis['coaching'] = coaching
                 analysis['valid'] = len(analysis['errors']) == 0 or accuracy_val >= 90.0
+                AE = float(en_eval.get('accuracy_score', 0.0) or 0.0)
+                AL = float(lu_eval.get('accuracy_score', 0.0) or 0.0)
+                analysis['en_accuracy'] = AE
+                analysis['lu_accuracy'] = AL
+                if accuracy_val < 30.0:
+                    analysis['stance'] = 'unknown'
+                    analysis['has_reference'] = False
+                    analysis['source'] = 'reference'
+                    analysis['errors'] = []
+                    analysis['warnings'] = []
+                    analysis['coaching'] = []
+                    analysis['stance_confidence'] = {}
+                else:
+                    AL = float(lu_eval.get('accuracy_score', 0.0) or 0.0) if lu_eval else 0.0
+                    AE = float(en_eval.get('accuracy_score', 0.0) or 0.0) if en_eval else 0.0
+                    raw_diff = abs(AL - AE)
+                    score_base = raw_diff + 50.0
+                    final_conf = score_base * self.stance_confidence_threshold * 0.01
+                    analysis['stance_confidence'] = {
+                        'final': min(92.0, final_conf),
+                        'winner': analysis['stance'],
+                        'delta': raw_diff,
+                        'en_garde': final_conf,
+                        'lunge': final_conf
+                    }
             else:
-                # No reference data available for this stance
                 analysis['source'] = 'no_reference'
-                analysis['valid'] = True  # Can't validate without reference
+                analysis['valid'] = True
         else:
-            # No reference data or unknown stance
-            analysis['source'] = 'no_reference' if not self.reference_analyzer else 'unknown_stance'
-            analysis['valid'] = True  # Can't validate without reference
+            analysis['source'] = 'no_reference'
+            analysis['valid'] = True
         
         return analysis
     
@@ -569,22 +680,24 @@ class PoseAnalyzer:
         frame = self.mp_compat.draw_landmarks(frame, landmarks, connections)
         
         if analysis_info:
-            warning_angles = [warn.get('angle') for warn in analysis_info.get('warnings', []) if warn.get('angle')]
-            error_angles = [err.get('angle') for err in analysis_info.get('errors', []) if err.get('angle')]
-            
-            for angle_name in warning_angles:
-                coords = self._get_angle_annotation_coords(landmarks, angle_name)
-                if coords:
-                    x, y = coords
-                    center = (int(x * w), int(y * h))
-                    cv2.circle(frame, center, 6, (0, 165, 255), -1)
-            
-            for angle_name in error_angles:
-                coords = self._get_angle_annotation_coords(landmarks, angle_name)
-                if coords:
-                    x, y = coords
-                    center = (int(x * w), int(y * h))
-                    cv2.circle(frame, center, 9, (0, 0, 255), -1)
+            joint_points = analysis_info.get('joint_points', {})
+            confidences = analysis_info.get('angle_confidence', {})
+            statuses = analysis_info.get('angle_status', {})
+
+            for angle_name, coords in joint_points.items():
+                if not coords:
+                    continue
+                if 'spine' in angle_name or angle_name == 'torso_angle':
+                    continue
+                if angle_name.startswith('nose') or angle_name.startswith('head'):
+                    continue
+                x, y, _ = coords
+                if y < 0.2:
+                    continue
+                status = statuses.get(angle_name, 'good')
+                color = self._get_status_color(status)
+                center = (int(x * w), int(y * h))
+                cv2.circle(frame, center, 3, color, -1)
         
         return frame
     
@@ -613,7 +726,12 @@ class PoseAnalyzer:
             landmark_idx, y_offset = coord_map[angle_name]
             if landmark_idx < len(landmarks.landmark):
                 landmark = landmarks.landmark[landmark_idx]
-                return landmark.x, landmark.y + y_offset
+                visibility = getattr(landmark, 'visibility', 1.0)
+                if visibility < 0.3:
+                    return None
+                x, y = landmark.x, landmark.y
+                if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+                    return x, y + y_offset
         
         return None
     
@@ -639,6 +757,22 @@ class PoseAnalyzer:
             return (255, 165, 0)  # Orange
         else:
             return (255, 255, 255)  # White
+
+    def _get_status_color(self, status: str) -> Tuple[int, int, int]:
+        """Return color for joint dots based on status."""
+        if status == 'good':
+            return (0, 255, 0)
+        if status == 'warning':
+            return (255, 255, 0)
+        return (0, 0, 255)
+    
+    def _get_confidence_color(self, confidence: float) -> Tuple[int, int, int]:
+        """Return a color for joint dots based on angle confidence."""
+        if confidence >= 70.0:
+            return (0, 255, 0)  # Green
+        if confidence >= 50.0:
+            return (255, 255, 0)  # Yellow
+        return (0, 0, 255)  # Red
     
     def select_left_side_person(self, results, frame):
         """Select the person on the LEFT side (white outfit) specifically."""
@@ -724,6 +858,10 @@ class PoseAnalyzer:
             if selected_landmarks:
                 angles = self.calculate_all_angles(selected_landmarks)
                 analysis_info = self.analyze_angles(angles)
+                analysis_info['joint_points'] = {
+                    k: (float(coord[0]), float(coord[1]), float(coord[2])) if coord is not None else None
+                    for k, coord in self.last_joint_centers.items()
+                }
                 frame = self.draw_pose_with_angles(frame, selected_landmarks, angles, analysis_info)
         
         self.last_analysis = analysis_info
@@ -991,6 +1129,7 @@ class PoseAnalysisMainWindow(QMainWindow):
         
         self.init_ui()
         self.setup_timer()
+        self._try_load_last_reference()
     
     def init_ui(self):
         """Initialize the user interface."""
@@ -1024,6 +1163,10 @@ class PoseAnalysisMainWindow(QMainWindow):
         # Learning tab: reference image / folder management
         learning_tab = self.create_learning_tab()
         tab_widget.addTab(learning_tab, "Learning")
+
+        # Add analysis tab to expose full video statistics (used by update_analysis_text_from_data)
+        analysis_tab = self.create_analysis_tab()
+        tab_widget.addTab(analysis_tab, "📈 Analysis")
 
         main_layout.addWidget(tab_widget)
         central_widget.setLayout(main_layout)
@@ -1096,6 +1239,9 @@ class PoseAnalysisMainWindow(QMainWindow):
         save_reference_btn.clicked.connect(self.save_learned_json)
         load_layout.addWidget(update_analyzer_btn)
         load_layout.addWidget(save_reference_btn)
+        self.use_latest_analyzer_btn = QPushButton("Use Latest Analyzer")
+        self.use_latest_analyzer_btn.clicked.connect(self.use_latest_analyzer)
+        load_layout.addWidget(self.use_latest_analyzer_btn)
         load_layout.addStretch()
         layout.addLayout(load_layout)
 
@@ -1328,6 +1474,21 @@ class PoseAnalysisMainWindow(QMainWindow):
         analysis_layout.addWidget(self.progress_bar)
         
         layout.addLayout(analysis_layout)
+
+        # Reference confidence scale slider
+        scale_layout = QHBoxLayout()
+        scale_label = QLabel("Reference Confidence Scale:")
+        scale_layout.addWidget(scale_label)
+        self.reference_confidence_slider = QSlider(Qt.Horizontal)
+        self.reference_confidence_slider.setRange(0, 100)
+        self.reference_confidence_slider.setValue(100)
+        self.reference_confidence_slider.setTickInterval(10)
+        self.reference_confidence_slider.setTickPosition(QSlider.TicksBelow)
+        scale_layout.addWidget(self.reference_confidence_slider)
+        self.reference_confidence_value_label = QLabel("100%")
+        scale_layout.addWidget(self.reference_confidence_value_label)
+        self.reference_confidence_slider.valueChanged.connect(self._on_reference_slider_changed)
+        layout.addLayout(scale_layout)
         
         # Real-time analysis toggle
         realtime_layout = QHBoxLayout()
@@ -1358,6 +1519,7 @@ class PoseAnalysisMainWindow(QMainWindow):
         self.inference_handedness_selector.addItem("Right-Handed", "right")
         self.inference_handedness_selector.addItem("Left-Handed", "left")
         self.inference_handedness_selector.currentIndexChanged.connect(self.update_inference_visualization)
+        self.inference_handedness_selector.currentIndexChanged.connect(self._on_inference_handedness_changed)
         header_layout.addWidget(self.inference_handedness_selector)
 
         header_layout.addWidget(QLabel("Stance:"))
@@ -1493,7 +1655,7 @@ class PoseAnalysisMainWindow(QMainWindow):
         self.tracking_confidence.setValue(0.5)
         self.tracking_confidence.valueChanged.connect(self.update_pose_analyzer)
         detection_layout.addWidget(self.tracking_confidence, 2, 1)
-        
+
         detection_group.setLayout(detection_layout)
         layout.addWidget(detection_group)
         
@@ -1762,23 +1924,82 @@ class PoseAnalysisMainWindow(QMainWindow):
         if not file_path:
             return
 
+        self._apply_reference_file(file_path, show_messages=True)
+
+    def _apply_reference_file(self, file_path: str, show_messages: bool = True) -> bool:
+        """Load references from a known path and persist it for future runs."""
         try:
             if not self.reference_analyzer.load_references(file_path):
-                QMessageBox.warning(
+                if show_messages:
+                    QMessageBox.warning(
                     self,
                     "Warning",
                     "Selected file did not contain valid reference data."
                 )
-                return
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load reference data:\n{str(e)}")
-            return
+                return False
+        except Exception as exc:
+            if show_messages:
+                QMessageBox.critical(self, "Error", f"Failed to load reference data:\n{str(exc)}")
+            return False
 
         self.reference_analyzer.save_references('reference_angles.json')
         self.statusBar().showMessage(f"✅ Loaded references from {os.path.basename(file_path)}")
+
         if hasattr(self, 'inference_json_status_label'):
             self.inference_json_status_label.setText(os.path.basename(file_path))
+
         self.on_reference_data_changed()
+        self._save_last_reference_path(file_path)
+        return True
+
+    def use_latest_analyzer(self):
+        """Reload the most recently saved analyzer (reference JSON)."""
+        path = self._load_last_reference_path()
+        if not path:
+            path = os.path.join(os.getcwd(), 'reference_angles.json')
+        if not os.path.exists(path):
+            QMessageBox.warning(
+                self,
+                "Analyzer Not Found",
+                "No saved analyzer JSON was found. Learn or upload a reference first."
+            )
+            return
+
+        if self._apply_reference_file(path, show_messages=False):
+            self.statusBar().showMessage(f"✅ Reloaded analyzer from {os.path.basename(path)}")
+            QMessageBox.information(
+                self,
+                "Analyzer Loaded",
+                f"Loaded the most recent analyzer data ({os.path.basename(path)})."
+            )
+
+    def _save_last_reference_path(self, path: str):
+        """Persist the most recently loaded reference file path."""
+        try:
+            with open(LAST_REFERENCE_PATH_STORE, 'w') as fh:
+                json.dump({'last_reference_path': path}, fh)
+        except Exception:
+            pass
+
+    def _load_last_reference_path(self) -> Optional[str]:
+        """Return the last loaded reference file path if it still exists."""
+        if not os.path.exists(LAST_REFERENCE_PATH_STORE):
+            return None
+        try:
+            with open(LAST_REFERENCE_PATH_STORE, 'r') as fh:
+                payload = json.load(fh)
+            path = payload.get('last_reference_path')
+            if isinstance(path, str):
+                return path
+        except Exception:
+            pass
+        return None
+
+    def _try_load_last_reference(self):
+        """Load the most recently used reference JSON without user interaction."""
+        last_path = self._load_last_reference_path()
+        if last_path and os.path.exists(last_path):
+            self._apply_reference_file(last_path, show_messages=False)
 
     def refresh_analyzer(self):
         """Rebuild the analyzer using stored reference data."""
@@ -1867,6 +2088,24 @@ class PoseAnalysisMainWindow(QMainWindow):
                 max_val = stats.get('max_acceptable', stats.get('max', mean))
                 lines.append(f"{angle_name.replace('_', ' ').title()}: {mean:.1f}° [{min_val:.1f}°-{max_val:.1f}°]")
             self.inference_angle_list.setText("\n".join(lines) if lines else "No learned angles yet.")
+
+    def _on_inference_handedness_changed(self, index: int):
+        """Keep the learning tab synchronized with the inference-handedness selector."""
+        handedness = self.inference_handedness_selector.itemData(index)
+        target = 'left' if str(handedness).lower().startswith('l') else 'right'
+        if hasattr(self, 'left_handed_checkbox') and hasattr(self, 'right_handed_checkbox'):
+            self.left_handed_checkbox.blockSignals(True)
+            self.right_handed_checkbox.blockSignals(True)
+            self.left_handed_checkbox.setChecked(target == 'left')
+            self.right_handed_checkbox.setChecked(target == 'right')
+            self.left_handed_checkbox.blockSignals(False)
+            self.right_handed_checkbox.blockSignals(False)
+            self.on_handedness_checkbox_changed()
+        if hasattr(self, 'learning_hand_tabs'):
+            target_index = 0 if target == 'left' else 1
+            self.learning_hand_tabs.blockSignals(True)
+            self.learning_hand_tabs.setCurrentIndex(target_index)
+            self.learning_hand_tabs.blockSignals(False)
     
     def open_video(self):
         """Open a bout video file for analysis."""
@@ -1976,8 +2215,31 @@ class PoseAnalysisMainWindow(QMainWindow):
         """Update frame information display."""
         self.frame_label.setText(f"Frame: {self.current_frame} / {self.total_frames}")
     
+    def _on_reference_slider_changed(self, value: int):
+        if hasattr(self, 'reference_confidence_value_label'):
+            self.reference_confidence_value_label.setText(f"{value}%")
+
+    def _apply_reference_confidence(self, analysis_info: Dict[str, Any]):
+        if not analysis_info:
+            return
+        AE = analysis_info.get('en_accuracy', 0.0)
+        AL = analysis_info.get('lu_accuracy', 0.0)
+        raw_diff = abs(AL - AE)
+        slider_value = self.reference_confidence_slider.value() if hasattr(self, 'reference_confidence_slider') else 0.0
+        threshold_scale = slider_value / 12.7 if 12.7 else 0.0
+        score = min(100.0, threshold_scale * raw_diff)
+        stance = analysis_info.get('stance', 'unknown')
+        analysis_info['stance_confidence'] = {
+            'final': score,
+            'winner': stance,
+            'delta': raw_diff,
+            'en_garde': score if stance == 'en_garde' else 0.0,
+            'lunge': score if stance == 'lunge' else 0.0
+        }
+
     def update_error_list(self, analysis_info: Dict[str, Any]):
         """Update the error list panel with current frame's analysis results."""
+        self._apply_reference_confidence(analysis_info)
         if not analysis_info:
             self.error_list.setText("No pose detected.\n\nMake sure a person is visible in the frame.")
             return
@@ -1992,9 +2254,19 @@ class PoseAnalysisMainWindow(QMainWindow):
         handedness = analysis_info.get('handedness', self.pose_analyzer.current_handedness)
         handedness_title = "Left" if str(handedness).lower().startswith('l') else "Right"
         text_lines = [
+            "Feedback:",
             f"Stance: {stance_title}",
             f"Handedness: {handedness_title}"
         ]
+        
+        accuracy = analysis_info.get('accuracy')
+        if analysis_info.get('has_reference') and accuracy:
+            text_lines.append(f"Reference match accuracy: {accuracy:.0f}%")
+        confidence_info = analysis_info.get('stance_confidence', {})
+        winner = confidence_info.get('winner')
+        final_conf = confidence_info.get('final')
+        if winner and final_conf is not None:
+            text_lines.append(f"Stance confidence: {final_conf:.1f}%")
         
         # Check if we have reference data
         if source == 'no_reference' or (stance in ['en_garde', 'lunge'] and not has_reference):
@@ -2057,6 +2329,9 @@ class PoseAnalysisMainWindow(QMainWindow):
                 text_lines.append(line)
                 if message:
                     text_lines.append(f"    {message}")
+                tip = err.get('feedback')
+                if tip:
+                    text_lines.append(f"    Tip: {tip}")
         else:
             text_lines.append("")
             text_lines.append("✅ No errors detected!")
@@ -2087,6 +2362,9 @@ class PoseAnalysisMainWindow(QMainWindow):
                 text_lines.append(line)
                 if message:
                     text_lines.append(f"    {message}")
+                tip = warn.get('feedback')
+                if tip:
+                    text_lines.append(f"    Tip: {tip}")
         
         accuracy = analysis_info.get('accuracy')
         if analysis_info.get('has_reference') and accuracy:
@@ -2233,15 +2511,21 @@ class PoseAnalysisMainWindow(QMainWindow):
             reference_analyzer=self.reference_analyzer
         )
         self.pose_analyzer.set_handedness(handedness)
-    
+
     def update_analysis_text(self, angles: dict, analysis_info: Optional[Dict[str, Any]] = None):
         """Update analysis text with current angles."""
         text = "Current Frame Analysis:\n\n"
         
+        angle_ranges = analysis_info.get('angle_ranges', {}) if analysis_info else {}
+
         if angles:
             for angle_name, value in angles.items():
                 if value is not None:
-                    text += f"{angle_name.replace('_', ' ').title()}: {value:.1f}°\n"
+                    text += f"{angle_name.replace('_', ' ').title()}: {value:.1f}°"
+                    range_info = angle_ranges.get(angle_name)
+                    if range_info:
+                        text += f" (acceptable: {range_info['min']:.1f}° - {range_info['max']:.1f}°)"
+                    text += "\n"
         else:
             text += "No pose detected in current frame"
             return  # nothing to append below
@@ -2254,6 +2538,33 @@ class PoseAnalysisMainWindow(QMainWindow):
                     text += "✅ Matches learned lunge window\n"
                 else:
                     text += "⚠️ Slight deviation from learned lunge\n"
+
+            action_ok = analysis_info.get('lunge_action_ok')
+            if action_ok is not None:
+                text += "\nLunge action result: "
+                text += "✅ OK" if action_ok else "⚠️ Needs adjustment"
+                action_similarity = analysis_info.get('lunge_action_similarity_percent')
+                if action_similarity is not None:
+                    text += f" ({action_similarity:.1f}% similarity)\n"
+                else:
+                    text += "\n"
+
+            coaching_entries = analysis_info.get('coaching', [])
+            if coaching_entries:
+                text += "\nCoaching Tips:\n"
+                for entry in coaching_entries:
+                    tip = entry.get('feedback')
+                    angle_name = entry.get('angle')
+                    if tip and angle_name:
+                        text += f"- {angle_name.replace('_', ' ').title()}: {tip}\n"
+
+            joint_points = analysis_info.get('joint_points', {})
+            if joint_points:
+                text += "\nJoint Points (x, y, z normalized):\n"
+                for angle_name, coords in joint_points.items():
+                    if coords:
+                        x, y, z = coords
+                        text += f"- {angle_name.replace('_', ' ').title()}: ({x:.2f}, {y:.2f}, {z:.2f})\n"
         
         self.analysis_text.setText(text)
     

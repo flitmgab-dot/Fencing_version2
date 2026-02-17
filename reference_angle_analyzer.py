@@ -37,6 +37,17 @@ class ReferenceAngleAnalyzer:
             }
         }
         self.min_error_deviation = 5.0
+        self._coaching_templates = {
+            'knee': "Drive through the toes and keep the knee tracking over the foot.",
+            'hip': "Keep your hips level and square to the target.",
+            'shoulder': "Relax your shoulders and pull the blade-supporting arm back.",
+            'elbow': "Stay bent just enough to offer reach without locking the arm.",
+            'wrist': "Keep the wrist firm but flexible so the blade follows the arm.",
+            'ankle': "Plant the foot firmly and keep weight balanced over the toes.",
+            'foot_angle': "Stack the foot in line with your stance, no cruising inside/outside.",
+            'torso_angle': "Keep the torso rotated toward the opponent without collapsing.",
+            'spine_alignment': "Lift through the spine and keep the shoulders over the hips."
+        }
     
     def analyze_reference_video(self, video_path: str, stance_type: str, pose_analyzer) -> Dict:
         """
@@ -239,7 +250,7 @@ class ReferenceAngleAnalyzer:
                     maxs.append(stats['max'])
             
             if means:
-                ideal_value = float(np.mean(means))
+                ideal_value = float(np.median(means))
                 mean_std = float(np.mean(stds))
                 
                 # Core tolerance (not used for hard errors, kept for debugging/metadata)
@@ -253,8 +264,10 @@ class ReferenceAngleAnalyzer:
                 # lunge frames (from en garde to final lunge) stay valid.
                 global_min = float(np.min(mins))
                 global_max = float(np.max(maxs))
-                min_acceptable = global_min - 20.0
-                max_acceptable = global_max + 20.0
+                range_span = max(global_max - global_min, 1.0)
+                margin = range_span * 0.05
+                min_acceptable = global_min - margin
+                max_acceptable = global_max + margin
                 
                 ideal[angle_name] = {
                     'ideal_value': ideal_value,
@@ -300,6 +313,10 @@ class ReferenceAngleAnalyzer:
         errors = []
         warnings = []
         perfect = []
+        accuracy_contributions = []
+        angle_confidences = {}
+        angle_statuses = {}
+        angle_ranges = {}
         
         for angle_name, angle_value in angles.items():
             if angle_value is None or np.isnan(angle_value):
@@ -308,51 +325,132 @@ class ReferenceAngleAnalyzer:
             if angle_name not in ideal:
                 continue
             
+            if not self._should_evaluate_angle(angle_name, handedness):
+                continue
+
             ideal_data = ideal[angle_name]
             ideal_value = ideal_data['ideal_value']
             min_acceptable = ideal_data['min_acceptable']
             max_acceptable = ideal_data['max_acceptable']
             
             deviation = abs(angle_value - ideal_value)
-            
-            if deviation <= self.min_error_deviation:
+            tolerance = max(ideal_data.get('tolerance', self.min_error_deviation), self.min_error_deviation)
+            if tolerance <= 0:
+                tolerance = self.min_error_deviation
+            outside_range = angle_value < min_acceptable or angle_value > max_acceptable
+            status = 'perfect' if deviation <= self.min_error_deviation and not outside_range else \
+                     'warning' if deviation <= tolerance and not outside_range else 'error'
+            score = self._calculate_accuracy_contribution(deviation, tolerance, outside_range)
+            accuracy_contributions.append(score)
+            angle_confidences[angle_name] = max(0.0, min(1.0, score)) * 100.0
+            angle_ranges[angle_name] = {
+                'min': min_acceptable,
+                'max': max_acceptable
+            }
+            base_min = ideal_data.get('min', min_acceptable)
+            base_max = ideal_data.get('max', max_acceptable)
+            if base_min <= angle_value <= base_max:
+                status = 'good'
+            elif angle_value < base_min - 5.0 or angle_value > base_max + 5.0:
+                status = 'error'
+            else:
+                status = 'warning'
+            angle_statuses[angle_name] = status
+            feedback = self._angle_coaching_tip(angle_name, deviation, status)
+
+            if deviation <= self.min_error_deviation and not outside_range:
                 perfect.append({
                     'angle': angle_name,
                     'current': angle_value,
                     'ideal': ideal_value,
-                    'deviation': deviation
+                    'deviation': deviation,
+                    'feedback': feedback
                 })
                 continue
-
-            # Only flag as error if outside the learned motion range (+/- 20° margin)
-            if angle_value < min_acceptable or angle_value > max_acceptable:
+            
+            detail = (
+                f"{angle_name.replace('_', ' ').title()}: {angle_value:.1f}° "
+                f"(ideal: {ideal_value:.1f}°, off by {deviation:.1f}°)"
+            )
+            if deviation <= tolerance and not outside_range:
+                warnings.append({
+                    'angle': angle_name,
+                    'current': angle_value,
+                    'ideal': ideal_value,
+                    'deviation': deviation,
+                    'feedback': feedback,
+                    'message': detail
+                })
+            else:
                 errors.append({
                     'angle': angle_name,
                     'current': angle_value,
                     'ideal': ideal_value,
                     'deviation': deviation,
-                    'message': f"{angle_name.replace('_', ' ').title()}: {angle_value:.1f}° (ideal: {ideal_value:.1f}°, off by {deviation:.1f}°)"
+                    'feedback': feedback,
+                    'message': detail
                 })
-            else:
-                # Within 20 degree margin but outside strict 5° window - still acceptable
-                perfect.append({
-                    'angle': angle_name,
-                    'current': angle_value,
-                    'ideal': ideal_value,
-                    'deviation': deviation
-                })
-        
-        return {
+        total_scores = len(errors) + len(perfect) + len(warnings)
+        accuracy_score = (
+            sum(accuracy_contributions) / total_scores * 100.0
+            if total_scores > 0 else 0.0
+        )
+
+        result = {
             'has_reference': True,
             'stance': stance_type,
             'errors': errors,
-            'warnings': [],  # Removed - only using 20 degree margin (errors or perfect)
+            'warnings': warnings,
             'perfect': perfect,
-            'total_evaluated': len(errors) + len(perfect),
-            'accuracy_score': (len(perfect) / (len(errors) + len(perfect)) * 100) 
-                             if (len(errors) + len(perfect)) > 0 else 0
+            'total_evaluated': total_scores,
+            'accuracy_score': accuracy_score
         }
+        if angle_confidences:
+            result['angle_confidence'] = angle_confidences
+        if angle_statuses:
+            result['angle_status'] = angle_statuses
+        if angle_ranges:
+            result['angle_ranges'] = angle_ranges
+        return result
     
+    def _should_evaluate_angle(self, angle_name: str, handedness: str) -> bool:
+        """Skip non-dominant arm angles based on handedness."""
+        if handedness == 'right':
+            return angle_name not in {'left_shoulder', 'left_elbow', 'left_wrist'}
+        if handedness == 'left':
+            return angle_name not in {'right_shoulder', 'right_elbow', 'right_wrist'}
+        return True
+
+    def _calculate_accuracy_contribution(self, deviation: float, tolerance: float, outside_range: bool) -> float:
+        """Score how well a joint matches the reference without being too punitive."""
+        if outside_range:
+            return 0.25
+        if deviation <= self.min_error_deviation:
+            return 1.0
+
+        if deviation <= tolerance:
+            available_span = max(tolerance - self.min_error_deviation, 0.1)
+            ratio = (deviation - self.min_error_deviation) / available_span
+            ratio = min(max(ratio, 0.0), 1.0)
+            return 0.6 + (1.0 - ratio) * 0.4
+
+        over_ratio = min(max((deviation - tolerance) / max(tolerance, 1.0), 0.0), 1.0)
+        return 0.35 + (1.0 - over_ratio) * 0.25
+
+    def _angle_coaching_tip(self, angle_name: str, deviation: float, status: str) -> str:
+        """Return a coaching cue for the requested angle and severity."""
+        key = angle_name
+        for prefix in ('left_', 'right_'):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+                break
+        template = self._coaching_templates.get(key, "Keep this joint steady and controlled.")
+        if status == 'perfect':
+            return f"{template} Keep it locked in."
+        if status == 'warning':
+            return f"{template} Slight drift—look for a small correction."
+        return f"{template} Heavy deviation—reset your posture before continuing."
+
     def save_references(self, filepath: str):
         """Save reference data to file."""
         data = {
